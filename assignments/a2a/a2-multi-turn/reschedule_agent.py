@@ -69,8 +69,14 @@ def make_agent_card(base_url: str) -> AgentCard:
 
 def parse_new_date(text: str) -> date | None:
     """Ngày hợp lệ: đúng định dạng YYYY-MM-DD và SAU hôm nay (TODAY). Sai → None."""
-    # TODO A2.1
-    raise NotImplementedError("TODO A2.1: parse_new_date")
+    text = text.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return None
+    try:
+        d = date.fromisoformat(text)
+    except ValueError:  # vd 2026-13-01: đúng dạng nhưng không phải ngày có thật
+        return None
+    return d if d > TODAY else None
 
 
 class RescheduleExecutor(AgentExecutor):
@@ -94,25 +100,57 @@ class RescheduleExecutor(AgentExecutor):
 
         # ---- Lượt trả lời cho một task đang INPUT_REQUIRED --------------------------
         if session is not None:
-            # TODO A2.2: kiểm tra ngày bằng parse_new_date(text)
-            #   - sai  → tăng session["attempts"]; hết MAX_ATTEMPTS lần → updater.failed(...)
-            #            còn lượt → updater.requires_input(...) nêu định dạng đúng + số lần còn lại
-            #   - đúng → cập nhật SHIPMENTS[...]["eta"], add_artifact(name="reschedule",
-            #            data part {"tracking_id", "old_eta", "new_eta"}) rồi updater.complete(...)
-            #   Nhớ xoá session khi task kết thúc.
-            raise NotImplementedError("TODO A2.2: lượt trả lời")
+            tracking_id = session["tracking_id"]
+            new_date = parse_new_date(text)
+            if new_date is None:
+                session["attempts"] += 1
+                left = MAX_ATTEMPTS - session["attempts"]
+                if left <= 0:
+                    self.sessions.pop(task.id, None)
+                    await updater.failed(message=reply(
+                        f"Nhập sai ngày {MAX_ATTEMPTS} lần, huỷ yêu cầu đổi lịch {tracking_id}."))
+                else:
+                    await updater.requires_input(message=reply(
+                        f"Ngày không hợp lệ. Cần dạng YYYY-MM-DD và sau {TODAY.isoformat()}. "
+                        f"Còn {left} lần thử."))
+                return
+
+            old_eta = SHIPMENTS[tracking_id]["eta"]
+            new_eta = new_date.isoformat()
+            SHIPMENTS[tracking_id]["eta"] = new_eta
+            self.sessions.pop(task.id, None)
+            await updater.add_artifact(
+                name="reschedule",
+                parts=[new_data_part({"tracking_id": tracking_id, "old_eta": old_eta, "new_eta": new_eta},
+                                     media_type="application/json")],
+            )
+            await updater.complete(message=reply(f"Đã đổi lịch giao {tracking_id} từ {old_eta} sang {new_eta}."))
+            return
 
         # ---- Lượt đầu ------------------------------------------------------------------
-        # TODO A2.3: giống A1 — không có mã → reject; không tìm thấy → failed;
-        #   đã giao (status == "delivered") → reject.
-        #   Còn lại: lưu self.sessions[task.id] = {"tracking_id": ..., "attempts": 0}
-        #   rồi updater.requires_input(...) hỏi ngày mới (nêu định dạng YYYY-MM-DD).
-        raise NotImplementedError("TODO A2.3: lượt đầu")
+        m = TRACKING_RE.search(text)
+        if not m:
+            await updater.reject(message=reply("Reschedule-agent chỉ đổi lịch giao cho vận đơn dạng VD-xxxx."))
+            return
+        tracking_id = m.group(0)
+        shipment = SHIPMENTS.get(tracking_id)
+        if shipment is None:
+            await updater.failed(message=reply(f"Không tìm thấy vận đơn {tracking_id}."))
+            return
+        if shipment["status"] == "delivered":
+            await updater.reject(message=reply(f"Vận đơn {tracking_id} đã giao, không đổi lịch được."))
+            return
+
+        self.sessions[task.id] = {"tracking_id": tracking_id, "attempts": 0}
+        await updater.requires_input(message=reply(
+            f"Vận đơn {tracking_id} đang dự kiến giao {shipment['eta']}. "
+            f"Ngày giao mới? (YYYY-MM-DD, sau {TODAY.isoformat()})"))
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        # TODO A2.4: dọn session của task (context.task_id) rồi chuyển task sang CANCELED:
-        #   TaskUpdater(event_queue=..., task_id=context.task_id, context_id=context.context_id).cancel(...)
-        raise NotImplementedError("TODO A2.4: cancel")
+        self.sessions.pop(context.task_id, None)
+        updater = TaskUpdater(event_queue=event_queue, task_id=context.task_id, context_id=context.context_id)
+        await updater.cancel(message=new_text_message(
+            "Đã huỷ yêu cầu đổi lịch.", context_id=context.context_id, task_id=context.task_id))
 
 
 # ---- Phần khung, không cần sửa ---------------------------------------------------------
